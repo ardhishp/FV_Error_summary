@@ -42,6 +42,25 @@ Every fix has been compile-checked with slang. **JasperGold re-runs are pending 
 
 ---
 
+## Why these bugs are found now and not earlier
+1. **New, sharper checks.**
+   - The per-slot FIFO liveness check (`AST_slot_msg_in_eventually_out`) tracks each message slot by slot. Before it, the checks only looked at the head of a FIFO or at a single symbolic message.
+   - Bugs it caught: #4, #6, #7 and #9.
+2. **One bug was hiding the next.**
+   - The `&&` credit-return bug (#4) meant egress credits were never refilled, so very little traffic flowed.
+   - Once it was fixed, traffic flowed normally and that exposed SCRS dropping passing messages (#6, #7) and the double credit return (#8).
+   - The InjAS token-loss fixes (#1, #3) made anti-starvation work at all, which then exposed the shared-counter starvation (#10).
+3. **The topology changed but the code was not fully updated.** Some code still assumed the old layout:
+   - D2 moved to an 8-hop full ring, but the CSB depth stayed hard-coded at 12 (#2).
+   - D1/D3 moved to one ASF per column (`NUM_SRC_NODE = 1`), but the ASF still assumed column 0 or column 5 (#9).
+4. **Shorter counterexamples.**
+   - With the masking bugs removed, the failing traces became short enough to find quickly. Example: the D1 col1 egress failure went from 8+6 cycles in about 7k s to 7+1 cycles in about 1.3k s.
+   - Earlier runs often ended bounded or timed out before reaching these failures.
+5. **Vacuous or ungated checks were hiding real results.**
+   - Gating the checks (`ENABLE_SLOT_CHECKS`, `ENABLE_CHECKS`, cover guards) removed unreachable and vacuous results.
+   - The remaining failures are now meaningful instead of being lost in noise.
+6. **Tighter forward-progress bounds.** The `fwd_prog` sweeps (for example, TA 100–120 cycles) expose long waits that a pure liveness run does not report quickly (#10).
+
 ## Checker / environment changes
 - **New checks:**
   - Per-slot FIFO liveness `AST_slot_msg_in_eventually_out` (egress, colloc and TGR FIFOs).
