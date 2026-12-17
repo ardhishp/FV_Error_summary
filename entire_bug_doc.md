@@ -23,6 +23,15 @@ All fixes were checked with `slang`. **JasperGold re-runs are still pending** fo
 | 14 | – (regression: 8 undetermined, 3 unreachable covers) | TA "presented" covers on the non-accepting port; `COV_d1_ta_any_tgr_return` | `cms_ta` (checker) | #12a misread the hring direction: turn traffic arrives only on the accepting port, so presented covers on the other port are illegal | `cms/cms_ta.sv` | ⏳ |
 | 15 | `C0R1_egr_fifo_eve_out.fsdb` | D1 col0 row1 egress colloc-DN FIFO slot[1] `AST_slot_msg_in_eventually_out` | `cms_tgr` | TGR colloc-right FIFO (depth 4) overflowed: credits allow up to 7 msgs; the overflow dropped the egress's colloc msg, so its colloc credit never returned | `cms/cms_tgr.sv` (superseded by #16) | ⏳ |
 | **16** | – (**MAJOR CHANGE**; TGR buffer-full covers hit in ~5 cycles) | TGR `COV_*_after_noncolloc_buffer_full`, all TGR/TA depths | `cms_tgr`, `mesh_top` | `fifo_full[MY_COLUMN]` was undriven (free input → `\|fifo_full` covers trivially hit); TGR depth was a per-domain guess inside `cms_tgr` instead of the per-instance credit budget; ASF-column FIFOs were dead state; D3 TA depth 12 had no basis | `cms/cms_tgr.sv`, `mesh/sva/mesh_top.sv` | ⏳ |
+| 17 | – (regression after #1–#16: 19 bounded covers) | TGR `COV_*_valid_out_after_colloc_buffer_full` / `_noncolloc_buffer_full` (D1 col0, D2 hops 0/3/4/7) | `cms_tgr` (checker) | 11 can never be hit: the credits that can reach the FIFO are fewer than its depth (or than depth + the outgoing message). 8 (D2 colloc) are reachable but need all 21 credits in one FIFO, far deeper than the bound reached. The tool cannot prove the cross-module credit invariant, so all show as bounded | none (analysis only) | analysis |
+| 18a | – (follow-up to #17) | TGR FIFO map: FIFOs, depths, contents per TGR | `cms_tgr` | Every TGR has 4 FIFOs (2 colloc + 2 per-column). Depth = largest credit pool of any one FIFO (D1 col0 8, D1 col1/D3 2, D2 21). In 8 TGRs one per-column FIFO is never written (dead state), including four 21-deep D2 FIFOs | none (analysis only) | analysis |
+| 18b | – (follow-up to 18a) | CSB FIFO map: FIFOs, depths, contents per CSB | `crs_csb` | 5 CSBs (D1 col0 row2 depth 10, D2 hops 1/2/5/6 depth 24), 2 FIFOs each (one per local agent, chosen by `src_agt`); no per-column FIFO because a CSB is a pure sink; no dead FIFOs; depth = full credit pool | none (analysis only) | analysis |
+| 18c | – (follow-up to 18b) | TA FIFO map: FIFOs, depths, contents per TA | `cms_ta` | One FIFO per destination row/hop except own (3 in D1/D3, 7 in D2), all depth 4 = `MAX_TA_CREDITS_PER_TGR` (one feeding TGR, credits not per row). D1 col1, D3 col5 and D3 col6 TAs never receive traffic: 9 dead FIFOs (36 entries) | none (analysis only) | analysis |
+| 18d | – (follow-up to 18c) | Egress FIFO map: FIFOs, depths, contents per SCMS / CRS egress | `cms_egress`, `crs_egress` | One FIFO per routing row (`ta_row` / `dst_row`) except own + 2 colloc FIFOs split by agent (5 in D1/D3, 9 in D2), all depth 2 (egress is back-pressured by `ASM_ready_*`, total occupancy ≤ 2). D1 col1, D3 col5, D3 col6 SCMS per-row FIFOs never written: 9 dead FIFOs (18 entries) | none (analysis only) | analysis |
+| 18e | – (follow-up to 18a–18d) | Depth table: every FIFO of TGR / TA / egress / CSB per domain, current vs calculated vs expected | all | Only the TGR has a mismatch: one depth for colloc and per-column although their credit pools differ (D1 col0 7 vs 8, D2 21 vs 16) | none (analysis only) | analysis |
+| **18f** | – (follow-up to 18e; 11 never-hit TGR covers from #17) | TGR `COV_*_buffer_full` (D1 col0, D2 hops 0/3/4/7) | `cms_tgr`, `cms_top`, `mesh_top` | Colloc and per-column TGR FIFOs shared `TGR_BUFFER_DEPTH`, so the kind with the smaller credit pool could never fill. New parameter `TGR_COLLOC_BUFFER_DEPTH`; D1 col0 colloc 8 → 7, D2 per-column 21 → 16 | `cms/cms_tgr.sv`, `cms/cms_top.sv`, `mesh/sva/mesh_top.sv` | ⏳ |
+| 18g | – (follow-up to 18f) | TGR `COV_left_valid_out_after_noncolloc_buffer_full` (D1 col0) | `cms_tgr` (checker) | Unreachable for any depth: at col0 the left output is colloc-left only, so it needs FIFO[3] full (8) + 1 colloc message = 9 > 8 credits. Cover now generated only in D2 | `cms/cms_tgr.sv` | ⏳ |
+| 19 | – (follow-up to 18f) | TGR `COV_right/left_valid_out_after_colloc_buffer_full` (D1 col0) | `cms_tgr` (checker) | Unreachable at depth 7 although 7 credits exist: colloc FIFO drains 1/cycle and never stalls (`right/left_ready_in` always 1 at col0), arrivals ≤ 2/cycle with only ~3 dual-write cycles → peak occupancy 6 (right) / 5 (left) < 7 | – (analysis only) | ⏳ |
 
 ---
 
@@ -940,6 +949,23 @@ Credit parameters (`mesh_top.sv:20-29`): `MAX_TGR_CREDITS_PER_EGRESS`=2, `MAX_CS
 | TA | D3 cols 5/6 | **4** (`MAX_TA_CREDITS_PER_TGR`) | Kept equal to the TA credit count, like every other TA; was 12 |
 | TA / CSB / ASF / Egress | others | unchanged | Already match the worst case (Table A) |
 
+### How the colloc and per-column depths are calculated
+
+The full derivation is in `FV_change_table.md`, section **"#16 – How the colloc and per-column depths are calculated"**. Summary:
+
+- **Colloc FIFOs** hold messages whose final destination is this TGR's own node. They are split by `src_agt`: 1 → colloc-right, 0 → colloc-left.
+- **Per-column FIFOs** hold messages leaving this node on the hring towards column `colid` (`ta_col` if a turn is pending, else `dst_col`).
+- **Rule:** depth needed by one FIFO = sum of all credits, from every sender, that can produce a message landing in that FIFO. Credits are per destination row, and the TGR never back-pressures.
+- **Own egress colloc credits** (1 up + 1 dn) count 1 in each colloc FIFO (up → left, dn → right), but 2 in a per-column FIFO, because both paths can carry messages to the same column.
+
+| TGR instance | Colloc need | Per-column need | `TGR_BUFFER_DEPTH` = max |
+|---|---|---|---|
+| D1 col0 | rows 0/2/3 egress 3×2 + own 1 = **7** | rows 0/2/3 egress 3×2 + own 2 = **8** | **8** |
+| D1 col1, D3 cols 5/6 | own 1 | own 2 | **2** |
+| D2 hops 0/3/4/7 | 3 SCMS egress × 2 + 3 SCMS TA × 2 + 4 SCRS egress × 2 + own 1 = **21** | 3 SCMS egress × 2 + 4 SCRS egress × 2 + own 2 = **16** (TAs: 0, turned traffic ends in D2) | **21** |
+
+One depth is used for all three FIFOs of a TGR because they share the single `TGR_BUFFER_DEPTH` parameter (no new parameters allowed).
+
 ### Changes (file / line / what / why)
 
 | File | Line (after edit) | Change | Why |
@@ -979,6 +1005,578 @@ The generate is still one `if / else if / else` construct, so the hierarchical n
 - **State reduction:** D1 col1 / D3 TGR FIFOs 4 → 2. one ASF-column FIFO removed per TGR (col 2 for D1 / D2-top, col 4 for D2-bottom / D3). D2 FIFOs 22 → 21. D3 TA 12 → 4 per row FIFO.
 - **If any per-column full cover still hits within a few cycles**, send me the instance name: it would point to another undriven or free signal.
 - **Re-run:** all TGR buffer-full covers, all TGR / TA / egress slot checks, D1 col0 and D2 TA `fwd_prog`, and the #15 egress colloc-DN slot check.
+
+---
+
+## 17. TGR buffer-full covers still bounded after #16 – why each one cannot (or can hardly) be hit
+
+**Source:** cover regression after fixes #1–#16 (no FSDB). **No code change**; this item records the reason for each bounded entry.
+
+**Bounded entries reported** (engine, bound, time in s):
+```
+COV_right_valid_out_after_colloc_buffer_full     Bmcustom1 19   10692.8
+COV_left_valid_out_after_colloc_buffer_full      Bmcustom1 22    6678.9
+COV_left_valid_out_after_noncolloc_buffer_full   Bmcustom1 16    3878.0
+COV_right_valid_out_after_colloc_buffer_full     Htcustom2 26   38455.0
+COV_left_valid_out_after_colloc_buffer_full      Htcustom2 23   21221.8
+COV_right_valid_out_after_noncolloc_buffer_full  Htcustom2 17     763.9
+COV_left_valid_out_after_noncolloc_buffer_full   Bmcustom1 17    1333.7
+COV_right_valid_out_after_colloc_buffer_full     Htcustom2 25   29249.9
+COV_left_valid_out_after_colloc_buffer_full      Htcustom2 21    5449.9
+COV_right_valid_out_after_noncolloc_buffer_full  Htcustom2 17    1149.8
+COV_left_valid_out_after_noncolloc_buffer_full   Bcustom4  21  127262.6
+COV_right_valid_out_after_colloc_buffer_full     Htcustom2 24   21683.9
+COV_left_valid_out_after_colloc_buffer_full      Htcustom2 27   11559.4
+COV_right_valid_out_after_noncolloc_buffer_full  Bmcustom1 18    3460.4
+COV_left_valid_out_after_noncolloc_buffer_full   Bmcustom1 18    3389.1
+COV_right_valid_out_after_colloc_buffer_full     Htcustom2 24   19632.5
+COV_left_valid_out_after_colloc_buffer_full      Htcustom2 26   32220.6
+COV_right_valid_out_after_noncolloc_buffer_full  Bcustom4  21  141550.6
+COV_left_valid_out_after_noncolloc_buffer_full   Bmcustom1 17     943.8
+```
+
+**Instance mapping:** the report has no instance paths, so the mapping is inferred.
+- `gen_buf_full_cov` exists only in 5 TGRs (D1 col0 and D2 hops 0/3/4/7), each with 4 covers, i.e. 20 covers in total.
+- The first group has only 3 entries. The missing one, `COV_right_valid_out_after_noncolloc_buffer_full`, is exactly the one the analysis below says is reachable at D1 col0, so it was most likely covered.
+- The remaining 16 entries are the 4 D2 TGRs.
+- **To confirm:** check the instance paths in the report.
+
+### Background needed for every reason
+
+1. **The covers** (`cms/cms_tgr.sv`, `gen_buf_full_cov`) require, in the same cycle:
+   - a full FIFO: `fifo_colloc_right_full`, `fifo_colloc_left_full`, or `\|fifo_full` for the per-column FIFOs;
+   - **and** a message leaving on that side: `right/left_valid_out && right/left_ready_in`.
+2. **Credit budget:** the TGR never back-pressures, so the only limit on how many messages it holds is the credits the senders hold **towards this TGR's row/hop**. That is one shared pool for all FIFOs of the TGR.
+3. **A message keeps its credit until it actually leaves the TGR.** The outgoing message in the cover cycle is still in its FIFO (not yet popped) and still holds its credit.
+4. **Which FIFO can drive each output** (`fifo_right_req_valid[COL_END_ID:MY_COLUMN]`, `fifo_left_req_valid[MY_COLUMN:COL_START_ID]`):
+
+| TGR | Left output can come from | Right output can come from |
+|---|---|---|
+| D1 col0 (cols 0..3, `MY_COLUMN` = 0) | colloc-left only | colloc-right, FIFO[1], FIFO[3] |
+| D2 hops 0/7 (cols 0..3, `MY_COLUMN` = 3) | colloc-left, FIFO[0], FIFO[1] | colloc-right only |
+| D2 hops 3/4 (cols 3..6, `MY_COLUMN` = 3) | colloc-left only | colloc-right, FIFO[5], FIFO[6] |
+
+5. **Counting rule:**
+
+| Outgoing message comes from | Messages needed (each needs a credit) |
+|---|---|
+| The same FIFO that is full | depth |
+| A different FIFO | depth + 1 |
+
+6. **Depths and budgets** (from #16; `TGR_BUFFER_DEPTH` = max of the two needs, because all three FIFOs share one parameter):
+
+| TGR | `TGR_BUFFER_DEPTH` | Max colloc-L/R occupancy | Max per-column occupancy | Total credit pool |
+|---|---|---|---|---|
+| D1 col0 | 8 | 7 (rows 0/2/3 × 2 + own 1) | 8 (rows 0/2/3 × 2 + own up 1 + own dn 1) | 8 |
+| D2 hops 0/3/4/7 | 21 | 21 (3 SCMS egress × 2 + 3 SCMS TA × 2 + 4 SCRS egress × 2 + own 1) | 16 (3 SCMS egress × 2 + 4 SCRS egress × 2 + own 2; turned TA traffic never enters a per-column FIFO, its destination is in D2) | 22 |
+
+### Reason for every bounded entry
+
+**D1 col0 TGR** (first group, 3 entries)
+
+| # | Cover | Bound | Needs | Budget | Verdict | Reason |
+|---|---|---|---|---|---|---|
+| 1 | `COV_right_valid_out_after_colloc_buffer_full` | 19 | colloc-right = 8 | max 7 | **Never hit** | Only rows 0/2/3 (2 credits each, all `src_agt = 1`) and the own dn colloc credit (1) can write colloc-right. The own up credit goes to colloc-left, and the TA never sends to its own row. 7 < 8 |
+| 2 | `COV_left_valid_out_after_colloc_buffer_full` | 22 | colloc-left = 8 | max 7 | **Never hit** | Same as #1 with `src_agt = 0` and the own up credit. 7 < 8 |
+| 3 | `COV_left_valid_out_after_noncolloc_buffer_full` | 16 | FIFO[3] = 8 **plus** one colloc-left message leaving | pool 8 | **Never hit** | The left output at col0 can only come from colloc-left (a different FIFO), so 8 + 1 = 9 messages are needed. Filling FIFO[3] uses the whole pool (rows 6 + own up 1 + own dn 1), so no credit is left for a colloc-left message. 9 > 8 |
+| – | `COV_right_valid_out_after_noncolloc_buffer_full` | – | FIFO[3] = 8, its own head leaving on the right | pool 8 | Reachable (not in the bounded list) | The right output can be the head of the full FIFO[3] itself, so 8 messages are enough. 8 ≤ 8 |
+
+**D2 TGRs, hops 0/3/4/7** (4 groups × 4 entries = 16)
+
+| # | Cover | Bounds (4 instances) | Needs | Budget | Verdict | Reason |
+|---|---|---|---|---|---|---|
+| 4–7 | `COV_right_valid_out_after_noncolloc_buffer_full` | 17, 17, 18, 21 | a per-column FIFO = 21 | max 16 | **Never hit** | Only egress traffic leaving D2 enters a per-column FIFO: 3 other SCMS × 2 + 4 SCRS × 2 + own 2 = 16 < 21. At hops 0/7 it is impossible for a second reason too: the right output can only come from colloc-right, which needs a further 21 + 1 messages |
+| 8–11 | `COV_left_valid_out_after_noncolloc_buffer_full` | 17, 21, 18, 17 | a per-column FIFO = 21 | max 16 | **Never hit** | Same: 16 < 21. At hops 3/4 the left output can only come from colloc-left, which needs a further message |
+| 12–15 | `COV_right_valid_out_after_colloc_buffer_full` | 26, 25, 24, 24 | colloc-right = 21, its own head leaving on the right | max 21 | **Reachable but very deep** | See "Why the D2 colloc covers are so deep" |
+| 16–19 | `COV_left_valid_out_after_colloc_buffer_full` | 23, 21, 27, 26 | colloc-left = 21, its own head leaving on the left | max 21 | **Reachable but very deep** | Same |
+
+### Why the D2 colloc covers are so deep
+
+To fill one D2 colloc FIFO, **every** credit that can target it must be inside it in the same cycle:
+- all 3 other SCMS egresses and all 4 SCRS egresses have both credits towards this hop outstanding, all with the same `src_agt`;
+- all 3 other D2 TAs have 2 turned messages each in it. Each starts in D1/D3 and travels egress → D1/D3 TGR → ASF (2 credits) → hring → D2 TA → D2 ring → this TGR;
+- the own egress colloc message for this side is in it;
+- the FIFO cannot drain at all while it fills, then exactly its head is sent out.
+
+At most 2 messages enter per cycle (up + dn), and the TA path alone takes many cycles. So the shortest trace is far beyond the bounds reached (21–27). With 21-deep FIFOs in 4 TGRs the state space is very large.
+
+### Why the tool reports "bounded" and not "unreachable"
+
+Proving the 11 "never hit" covers needs an invariant that links the credit counters in other modules (egress, CRS, TA) to the number of entries in the TGR FIFOs. Induction does not find this invariant on its own, so the engines keep searching deeper and report a bound. This is the same situation as the `symb_msg_in` covers in #11. A bound of 16–27 only means "no trace up to that depth"; it is not evidence of a design problem.
+
+### Summary
+
+| Category | Entries | Reason |
+|---|---|---|
+| Never hit: colloc depth > colloc credits | 2 (D1 col0 colloc R/L) | 7 < 8 |
+| Never hit: full FIFO + outgoing message from another FIFO > credit pool | 1 (D1 col0 left non-colloc) | 8 + 1 > 8 |
+| Never hit: per-column depth > per-column credits | 8 (D2 non-colloc R/L) | 16 < 21 |
+| Reachable but very deep | 8 (D2 colloc R/L) | needs all 21 credits in one FIFO at once |
+| **Total** | **19** | |
+
+**Root cause of the "never hit" entries:** all three FIFOs of a TGR share one `TGR_BUFFER_DEPTH`, which is set to the larger of the colloc and per-column needs (#16). The FIFO kind with the smaller need can therefore never fill. This is expected and safe: the FIFOs are big enough, which is what #16 was for. It does not point to a model bug.
+
+### Options (not applied)
+
+1. **Never-hit covers (11):** generate them only where they can be hit:
+   - D1 col0: keep only `COV_right_valid_out_after_noncolloc_buffer_full`;
+   - D2: drop the non-colloc pair.
+
+   Or keep them and treat these entries as expected-unreachable.
+2. **D2 colloc covers (8):** keep them, and either accept "bounded" with the reason above or give them more depth and time.
+3. **Separate colloc and per-column depths:** this would make "full" reachable for both kinds, but it needs a second parameter, which was ruled out (no new parameters).
+
+---
+
+## 18. FIFO maps – TGR and CSB buffers: how many, how deep, what they hold
+
+**Source:** code and assumption review after #17. **No code change.**
+
+### 18a. TGR FIFO map – how many FIFOs each TGR has, their depth, what they hold, which are dead
+
+#### How a TGR builds and fills its FIFOs (`cms/cms_tgr.sv`)
+
+- **Column range** of the hring the TGR drives: D1 = 0..3 (ASF col 2); D2 D1-side (hops 0/7) = 0..3 (ASF col 2); D2 D3-side (hops 3/4) = 3..6 (ASF col 4); D3 = 3..6 (ASF col 4).
+- **FIFOs built** (lines 213–275): `tgr_fifo_per_colloc_left_dst` + `tgr_fifo_per_colloc_right_dst` for `MY_COLUMN`, and one `tgr_fifo_per_diff_dst` for every other column in the range **except the ASF column** (tied off, #16). So every TGR has **4 FIFOs**.
+- **All FIFOs of one TGR share one depth** (`TGR_BUFFER_DEPTH`, set per instance in `mesh/sva/mesh_top.sv`).
+- **Which messages reach a TGR** (`cms/cms_top.sv:503/649`): a vring message enters the TGR whose hop/row equals `ta_row` if a turn is still pending, else `dst_row`.
+- **Which FIFO it goes into** (`cms/cms_tgr.sv:128–131`, `204–206`):
+  - effective column = `ta_col` if a turn is still pending (`ta_valid && !ta_used`), else `dst_col`;
+  - effective column == `MY_COLUMN` → colloc FIFO (right if `src_agt == 1`, left if `src_agt == 0`);
+  - otherwise → per-column FIFO of that column.
+
+#### TGR depths and why (`TGR_BUFFER_DEPTH`, `mesh/sva/mesh_top.sv`)
+
+The TGR never back-pressures (`up/dn_ready_out = 1`), so a FIFO must hold every message that the outstanding credits can put into it. All FIFOs of one TGR share one depth, so the depth is set by the FIFO kind with the **largest** credit pool (rule from #16). Parameters: `NUM_ROWS = 4`, `NUM_CRS = 2` (mesh_top.f), `NUM_ROWS_IN_D2 = 2`, `NUM_FULL_RING = 8`, `MAX_TGR_CREDITS_PER_EGRESS = 2`, `MAX_CSB_CREDITS_PER_EGRESS = 2`, `MAX_CSB_CREDITS_PER_TA = 2`.
+
+| TGR | Formula (mesh_top line) | Depth | Max colloc-L/R occupancy | Max live per-column occupancy | Which FIFO sets the depth |
+|---|---|---|---|---|---|
+| D1 col0 | `(NUM_ROWS-1)*MAX_CSB_CREDITS_PER_EGRESS + MAX_TGR_CREDITS_PER_EGRESS` = 3 × 2 + 2 (619) | **8** | 7 = rows 0/2/3 CRS egress × 2 + own egress 1 (only the credit of the matching agent side) | 8 (FIFO[3]) = rows 0/2/3 CRS egress × 2 + own egress up 1 + dn 1 | FIFO[3] |
+| D1 col1 | `MAX_TGR_CREDITS_PER_EGRESS` = 2 (619) | **2** | 1 (own egress, one agent side) | 2 (FIFO[3]) = own up 1 + dn 1 | FIFO[3] |
+| D2 hops 0/7/3/4 | `(NUM_FULL_RING - NUM_ROWS_IN_D2*NUM_CRS - 1)*(MAX_TGR_CREDITS_PER_EGRESS + MAX_CSB_CREDITS_PER_TA) + NUM_ROWS_IN_D2*NUM_CRS*MAX_CSB_CREDITS_PER_EGRESS + (MAX_TGR_CREDITS_PER_EGRESS>>1)` = 3 × (2 + 2) + 4 × 2 + 1 (1035, 2026) | **21** | 21 = 3 other SCMS × (egress 2 + TA 2) + 4 SCRS egress × 2 + own egress 1 | 16 = 3 other SCMS egress × 2 + 4 SCRS egress × 2 + own up 1 + dn 1 (no TA traffic: turned traffic is always colloc) | colloc |
+| D3 col5/col6 | `MAX_TGR_CREDITS_PER_EGRESS` = 2 (1841) | **2** | 1 (own egress, one agent side) | 2 (FIFO[3]) = own up 1 + dn 1 | FIFO[3] |
+
+Consequences (used in #17): at D1 col0 the colloc FIFOs can never fill (7 < 8); at D2 the per-column FIFOs can never fill (16 < 21); D1 col1 / D3 have no CRS rows, so only the node's own 2 credits reach them. **Superseded by 18f:** colloc and per-column now have separate depths.
+
+#### Routing assumptions that decide which FIFOs are live (`cms/egress_d1_to_d2_cns.sv`, the file in `mesh/scripts/mesh_top.f`)
+
+| Assumption | Line | Effect |
+|---|---|---|
+| `ASM_d1_dst_not_dummy_col` (D1 col0, also binds the col0 CRS) | 141 | col0 sources never target col1 |
+| `ASM_d1_col1_dst_not_col0` | 192 | col1 never targets col0 |
+| `ASM_d1_ta_col_is_d2`, `ASM_d3_ta_col_is_d2` | 213, 351 | D1/D3 turns always pivot in D2: `ta_col == dst_col == 3` |
+| `ASM_d1_dst_not_d3` | 245 | D1 never targets D3 |
+| `ASM_d2_to_d1_wo_ta_col0/col1/col5/col6` | 261–285 | D2 → col0 exits at hop 7, col1 at hop 0, col5 at hop 3, col6 at hop 4 (`dst_row` = exit hop) |
+| `ASM_d2_ta_row_dst_col0`, `ASM_d2_ta_col_dst_col0` | 305, 314 | D2 → col0 with a turn: `ta_row == 7`, `ta_col == 0` (still hop 7, FIFO[0]) |
+| `ASM_d2_ta_row_dst_col1` | 323 | D2 → cols 1/5/6: never a turn |
+| `ASM_d3_col1_to_col2_not_possible` / `ASM_d3_col2_to_col1_not_possible` | 386, 408 | col5 never targets col6 and vice versa |
+| `ASM_d1_d3_dst_col_own_or_d2` (D1/D3 SCMS) | 430 | D1/D3 SCMS target only their own column or col 3 |
+
+#### FIFO map per TGR
+
+| TGR (instance) | `MY_COLUMN` | Depth | FIFO | Live? | What it holds |
+|---|---|---|---|---|---|
+| **D1 col0 row1** (`D1_SCMS_COL[0]`) | 0 | 8 | colloc-L / colloc-R | live | D1 col0 traffic to the row-1 agents: CRS rows 0/2/3 (2 credits each) + own egress (1) → max 7 |
+| | | | FIFO[3] | live | D1 col0 → D2 (with or without turn; turns pivot at col 3): CRS rows 0/2/3 + own up/dn → max 8 |
+| | | | FIFO[1] | **dead** | col0 never targets col1, `ta_col` is never 1; col0 and col1 are on separate 3-node hrings (`D12_HRING`, `mesh_top.sv:1450`) |
+| **D1 col1 row1** (`D1_SCMS_COL[1]`) | 1 | 2 | colloc-L / colloc-R | live | own egress to its own agents (`dst_row == 1`) |
+| | | | FIFO[3] | live | own egress → D2 (shares the 2 own credits with colloc) |
+| | | | FIFO[0] | **dead** | col1 never targets col0 |
+| **D2 hop 0** (`D1_SIDE_D2_SCMS_ROW[0]`) | 3 | 21 | colloc-L / colloc-R | live | D2 egress traffic to hop 0 + traffic from D1/D3 turned by the other D2 TAs + own egress → max 21 |
+| | | | FIFO[1] | live | D2 → D1 col1 (exit hop 0, no turn) → max 16 |
+| | | | FIFO[0] | **dead** | D2 → col0 always goes to hop 7 (`dst_row`/`ta_row` = 7) |
+| **D2 hop 7** (`D1_SIDE_D2_SCMS_ROW[1]`) | 3 | 21 | colloc-L / colloc-R | live | same as hop 0 |
+| | | | FIFO[0] | live | D2 → D1 col0, with or without a turn at the D1 col0 TA → max 16 |
+| | | | FIFO[1] | **dead** | D2 → col1 always goes to hop 0 |
+| **D2 hop 3** (D3-side D2 SCMS) | 3 | 21 | colloc-L / colloc-R | live | same as hop 0 |
+| | | | FIFO[5] | live | D2 → D3 col5 (exit hop 3, no turn) → max 16 |
+| | | | FIFO[6] | **dead** | D2 → col6 always goes to hop 4 |
+| **D2 hop 4** (D3-side D2 SCMS) | 3 | 21 | colloc-L / colloc-R | live | same as hop 0 |
+| | | | FIFO[6] | live | D2 → D3 col6 (exit hop 4, no turn) → max 16 |
+| | | | FIFO[5] | **dead** | D2 → col5 always goes to hop 3 |
+| **D3 col5 row1** (`D3_SCMS_COL[1]`) | 5 | 2 | colloc-L / colloc-R | live | own egress to its own agents (D3 intra = same row and column) |
+| | | | FIFO[3] | live | own egress → D2 (shares the 2 own credits with colloc) |
+| | | | FIFO[6] | **dead** | col5 never targets col6 |
+| **D3 col6 row1** (`D3_SCMS_COL[2]`) | 6 | 2 | colloc-L / colloc-R | live | own egress to its own agents |
+| | | | FIFO[3] | live | own egress → D2 |
+| | | | FIFO[5] | **dead** | col6 never targets col5 |
+
+Notes:
+- Traffic turned by a D2 TA always has `dst_col == 3` and `ta_used == 1`, so at a D2 TGR it only ever goes to a colloc FIFO, never to a per-column FIFO.
+- The comment "D1 col1 / D3 TGR only sees own-egress colloc traffic" in `cms_tgr.sv` refers to the egress's own-row (colloc) **credits**, not the colloc **FIFOs**: FIFO[3] in those TGRs is live and is fed with the same credits.
+- D2 → D1 traffic without a turn sinks at the D1 destination bridge straight off the hring; D2 → D1 col0 traffic with a turn is put on the D1 col0 vring by the col0 TA towards rows 0/2/3. Neither enters the D1 col0 TGR.
+
+#### Dead FIFOs (written by nothing, always empty)
+
+| TGR | Dead FIFO | Depth |
+|---|---|---|
+| D1 col0 | FIFO[1] | 8 |
+| D1 col1 | FIFO[0] | 2 |
+| D2 hop 0 | FIFO[0] | 21 |
+| D2 hop 7 | FIFO[1] | 21 |
+| D2 hop 3 | FIFO[6] | 21 |
+| D2 hop 4 | FIFO[5] | 21 |
+| D3 col5 | FIFO[6] | 2 |
+| D3 col6 | FIFO[5] | 2 |
+
+**Impact:**
+- No functional effect. Like the ASF-column FIFOs removed in #16, they are pure dead state: 4 × 21 + 8 + 4 × 2 = 100 unused FIFO entries.
+- No change to the #17 verdicts. `\|fifo_full` in the non-colloc covers only ORs in FIFOs that can never fill (always 0), and the max count for the live per-column FIFOs (8 at D1 col0, 16 at D2) is unchanged.
+
+**Option (not applied):** tie these slots off like the ASF columns, with no new parameter, by adding a per-instance condition to the `tgr_fifo_per_diff_dst` generate at `cms/cms_tgr.sv:213`. The condition keeps only the exit column(s) the instance can actually be routed to: D1 → 3; D3 → 3; D2 hop 0 → 1; hop 7 → 0; hop 3 → 5; hop 4 → 6.
+
+### 18b. CSB FIFO map – how many FIFOs each CSB has, their depth, what they hold
+
+#### How a CSB works (`cms/crs_csb.sv`)
+
+- **What it accepts** (lines 50–51): a vring message with `dst_row == MY_CRS_ID && dst_col == MY_COLUMN`, i.e. one whose **final** destination is this CRS. It never back-pressures (`ready = valid && match`), so its occupancy is limited only by credits, like the TGR.
+- **FIFOs**: 2, both `CSB_BUFFER_DEPTH` deep:
+
+| FIFO | Written when | Drains to (`cms/crs_top.sv:226–231`) |
+|---|---|---|
+| `csb_fifo_left` (line 58) | `src_agt == 1` | `agt1_drop` |
+| `csb_fifo_right` (line 78) | `src_agt == 0` | `agt0_drop` |
+
+- **Why there is no per-column FIFO:** a CSB is a pure sink. Every message in it is already at its final node, and the only outputs are the two local agent drop ports (no hring, no ASF, no TA). The only choice left is *which agent*, which is the `src_agt` split. A CRS's outgoing traffic leaves through its egress on the vring to the SCMS row, where the TGR does the column routing (18a).
+
+#### Which nodes have a CSB, and their depth
+
+| Node | Instance (`mesh/sva/mesh_top.sv`) | CSB? | Depth |
+|---|---|---|---|
+| D1 col0 row0 / row3 | `crs_bufferless` (792) | **no** – vring messages go straight to the agents; credit returns tied to 0 (`cms/crs_bufferless.sv:200–204`) | – |
+| D1 col0 row2 | `crs_top` (912) | yes, 2 FIFOs | (NUM_ROWS + NUM_CMS_PER_COL_D1) × MAX_CSB_CREDITS_PER_EGRESS = (4 + 1) × 2 = **10** |
+| D2 SCRS hops 1, 2, 5, 6 | `crs_top` (2638), depth `D2_CSB_BUFFER_DEPTH` (2621) | yes, 2 FIFOs each | `D2_NUM_SCMS_HOPS*(MAX_TGR_CREDITS_PER_EGRESS + MAX_CSB_CREDITS_PER_TA) + (D2_NUM_SCRS_HOPS-1)*MAX_CSB_CREDITS_PER_EGRESS + 2*(MAX_CSB_CREDITS_PER_EGRESS>>1)` = 4 × (2 + 2) + 3 × 2 + 2 × 1 = **24** |
+| D1 col1, D3, every SCMS | – | no CRS, so no CSB | – |
+
+#### What each CSB holds (justification of the depth)
+
+Like the TGR, the CSB never back-pressures, so the depth must cover every credit that can target it. Credits are not tied to `src_agt`, so in the worst case all of them land in **one** of the two FIFOs; each FIFO is therefore sized for the whole pool.
+
+**D1 col0 row2 CSB (depth 10)**
+
+| Source | Credits towards row 2 | Traffic |
+|---|---|---|
+| D1 col0 egress, rows 0 / 1 (CMS) / 3 | 3 × 2 = 6 | D1 col0 traffic with `dst_row == 2` |
+| D1 col0 TA (row 1) | 2 | D2 → D1 col0 traffic turned at the col0 TA (`ASM_d2d1_ta_horizontal`: `dst_row != 1`) |
+| own row-2 egress | 2 (1 up + 1 dn) | own traffic to its own agents |
+| **total** | **10** | = depth |
+
+**D2 SCRS CSB, hops 1 / 2 / 5 / 6 (depth 24)**
+
+| Source | Credits towards this hop | Traffic |
+|---|---|---|
+| 4 SCMS egresses (hops 0, 3, 4, 7) | 4 × 2 = 8 | D2 traffic to this SCRS |
+| 4 D2 TAs (hops 0, 3, 4, 7) | 4 × 2 = 8 | D1/D3 → D2 traffic turned onto the D2 ring with `dst_row` = this hop |
+| 3 other SCRS egresses | 3 × 2 = 6 | D2 traffic to this SCRS |
+| own egress | 2 (1 up + 1 dn) | own traffic to its own agents |
+| **total** | **24** | = depth |
+
+D1/D3 → D2 traffic **without** a turn never enters a D2 CSB: its `dst_row` is the pivot hop and it sinks at the D2 SCMS destination bridge straight off the hring (`cms/cms_top.sv:779–783`).
+
+#### Live / dead
+
+- **No dead CSB FIFOs.** Both agents can be the source in every case, so `csb_fifo_left` and `csb_fifo_right` are written in all 5 CSBs.
+- **Depth = the whole credit pool.** Credits are not tied to `src_agt`, so in the worst case every message has the same `src_agt` and lands in one FIFO (`mesh_top.sv:2618`).
+- **About 1 entry of headroom (not re-checked on the egress side):** the own-egress colloc credit appears to be per agent (`CSB2EGRESS_colloc_credit_return[0]` / `_up` for `src_agt == 0`, `[1]` / `_dn` for `src_agt == 1`, `cms/crs_csb.sv:143–148`). If so, only 1 own credit can land in each FIFO, so the most one FIFO can hold is 9 / 10 (D1) and 23 / 24 (D2). The FIFO can then never be full, but this is safe.
+- **Checks:** the CSB has no buffer-full covers, only `csb_fwd_prog_safety` (`MAX_COUNT` = depth, line 421).
+
+#### TGR vs CSB
+
+| | TGR (SCMS) | CSB (CRS) |
+|---|---|---|
+| Role | turns vring traffic onto the hring | final sink |
+| FIFOs | 4: colloc-L/R + 2 per-column | 2: left (agt1) / right (agt0) |
+| FIFO chosen by | effective column (`dst_col` / `ta_col`), then `src_agt` for colloc | `src_agt` only |
+| Output | hring (to ASF / TA / destination bridge) | local agent drop ports |
+| Depths | D1 col0 8, D1 col1 / D3 2, D2 21 | D1 col0 row2 10, D2 SCRS 24 |
+| Dead FIFOs | 8 per-column (18a) | none |
+| Buffer-full covers | yes (#17) | none |
+
+### 18c. TA FIFO map – how many FIFOs each TA has, their depth, what they hold, which are dead
+
+#### How a TA works (`cms/cms_ta.sv`)
+
+- **What it accepts** (lines 83–84): an hring message with `next_hop == LEFT_TA / RIGHT_TA` and `ta_col == MY_COLUMN` (`ta_row` is deliberately not checked). It never back-pressures (`ready = valid && match`), so its occupancy is limited only by credits.
+- **FIFOs** (lines 151–176): one `ta_fifo_per_diff_dst` per row/hop in `ROW_START_ID..ROW_END_ID` except `MY_ROW_INT`, selected by **`dst_row`**. The head is re-injected on the vring UP or DN (D1/D3: `rowid` vs `MY_ROW_INT`; D2: shortest path `dir_is_asc_d2`).
+- **Why per row:** the TA turns hring traffic onto the vring, so the only decision left is which row/hop to deliver to; credits are also kept per destination row (`TGR2TA_credit_counter[rowid]` in D1/D3, `CSB2TA_credit_counter[rowid]` in D2).
+
+| TA | Row range (`ROW_END_ID`) | FIFOs built | Count |
+|---|---|---|---|
+| D1 col0 / col1, D3 col5 / col6 (row 1) | 0..3 (`NUM_ROWS-1`) | FIFO[0], [2], [3] | 3 |
+| D2 hops 0 / 7 / 3 / 4 | 0..7 (`NUM_FULL_RING-1`) | every hop except its own | 7 |
+
+#### TA depth and why
+
+`TA_BUFFER_DEPTH = MAX_TA_CREDITS_PER_TGR = 4` for every TA (`mesh/sva/mesh_top.sv:620, 1036, 1842`; D3-side D2 also uses it).
+
+- Each TA sits on a 3-node hring (TGR, ASF, TA). The only TGR that sends to it is the **one TGR across the ASF**; the node's own TGR never sends to its own TA (the TGR only uses `RIGHT_TA / LEFT_TA` for `ta_col != MY_COLUMN`).
+- That TGR holds `MAX_TA_CREDITS_PER_TGR = 4` credits per TA column (`TA2TGR_credit_counter[colid]`, `cms/cms_tgr.sv`). The credit is per **TA**, not per destination row, so all 4 messages can carry the same `dst_row` and land in one FIFO. Each FIFO therefore needs 4.
+- The same 4 credits also cap the **whole TA** at 4 messages (`num_msg_in_ta`). A D2 TA has 7 × 4 = 28 entries but can never hold more than 4.
+
+#### What each TA holds
+
+| TA | Fed by (TGR across the ASF) | Traffic | Live FIFOs | Dead FIFOs |
+|---|---|---|---|---|
+| **D1 col0** | D2 hop 7 TGR, FIFO[0] | D2 → D1 col0 with a turn, `dst_row ∈ {0, 2, 3}` (`ASM_d2_out_ta_when_indirect`, `ASM_d2_ta_col_dst_col0`) | [0], [2], [3]; rows 0 / 3 are bufferless CRS, so their credit check is bypassed (`D1_BUFLESS_DST`, `cms/cms_ta.sv`) | none |
+| **D1 col1** | D2 hop 0 TGR | none: D2 → col1 never turns (`ASM_d2_ta_row_dst_col1`), col0 → col1 is forbidden (`ASM_d1_dst_not_dummy_col`), D1 / D3 turns always pivot at col 3 (`ASM_d1_ta_col_is_d2`, `ASM_d3_ta_col_is_d2`) | – | **[0], [2], [3]** |
+| **D2 hop 7** | D1 col0 TGR, FIFO[3] | D1 col0 → D2 with a turn, `dst_row != 7` (`ASM_d1_col0_ta_dst_row_not_7`) | [0]..[6] | none |
+| **D2 hop 0** | D1 col1 TGR, FIFO[3] | D1 col1 → D2 with a turn, `dst_row != 0` (`ASM_d1_col1_ta_dst_row_not_0`) | [1]..[7] | none |
+| **D2 hop 3** | D3 col5 TGR, FIFO[3] | D3 col5 → D2 with a turn, `dst_row != 3` (`ASM_d3_col5_ta_dst_row_not_3`) | all except own [3] | none |
+| **D2 hop 4** | D3 col6 TGR, FIFO[3] | D3 col6 → D2 with a turn, `dst_row != 4` (`ASM_d3_col6_ta_dst_row_not_4`) | all except own [4] | none |
+| **D3 col5** | D2 hop 3 TGR | none: D2 → col5 never turns, D1 cannot target D3 (`ASM_d1_dst_not_d3`), D3 turns pivot at col 3 | – | **[0], [2], [3]** |
+| **D3 col6** | D2 hop 4 TGR | none (same reasons) | – | **[0], [2], [3]** |
+
+Turns only happen in two directions: **D2 → D1 col0** (at the D1 col0 TA) and **D1 / D3 → D2** (at the D2 TAs). Nothing ever turns at D1 col1, D3 col5 or D3 col6, which matches the mesh_top comment "D3 TA carries no traffic" (`mesh_top.sv:1838`).
+
+#### Dead TA FIFOs
+
+| TA | Dead FIFOs | Entries |
+|---|---|---|
+| D1 col1 | [0], [2], [3] (whole TA) | 12 |
+| D3 col5 | [0], [2], [3] (whole TA) | 12 |
+| D3 col6 | [0], [2], [3] (whole TA) | 12 |
+| **Total** | 9 FIFOs | **36** |
+
+**Impact:**
+- No functional effect: pure dead state, like the dead TGR FIFOs (18a).
+- Any TA cover or check in these three TAs can never fire, so a bounded or unreachable result there has this reason. The TA-full covers (`num_msg_in_ta == TA_BUFFER_DEPTH`, `cms/cms_ta.sv:647–667`) are reachable in the D1 col0 and D2 TAs, where one TGR's 4 credits can fill the TA.
+
+#### TGR vs CSB vs TA
+
+| | TGR | CSB | TA |
+|---|---|---|---|
+| Input | vring | vring | hring |
+| Output | hring | local agents | vring |
+| FIFO chosen by | exit column | `src_agt` | `dst_row` |
+| FIFOs | 4 | 2 | 3 (D1 / D3), 7 (D2) |
+| Depth | 8 / 2 / 21 | 10 / 24 | 4 |
+| Dead | 8 per-column (18a) | none | whole TA at D1 col1, D3 col5, D3 col6 (9 FIFOs) |
+
+### 18d. Egress FIFO map – how many FIFOs each egress has, their depth, what they hold, which are dead
+
+#### How an egress works (`cms/cms_egress.sv`, `cms/crs_egress.sv`)
+
+- **Input:** messages injected by the two local agents (agt0, agt1).
+- **Routing row** (`cms/cms_egress.sv:161–202`, `cms/crs_egress.sv:168–176`): `ta_valid ? ta_row : dst_row`.
+  - routing row != my row → `egress_fifo_per_diff_dst[row]` (SCMS) / `crs_egress_fifo_per_dst[row]` (CRS); drained onto the vring UP or DN (D1/D3: `rowid` vs `MY_ROW_INT`; D2: `dir_is_asc_d2`) towards that row's TGR / CSB.
+  - routing row == my row → a **colloc FIFO** (`next_hop = COLLOC_TGR`), drained straight into the node's own TGR (SCMS) or CSB (CRS):
+    - `egress_fifo_per_colloc_up_dst`: written **only by agt0**;
+    - `egress_fifo_per_colloc_dn_dst`: written **only by agt1**.
+- **Credits:** each per-row FIFO needs a credit for its destination row (`MAX_TGR_CREDITS_PER_EGRESS = 2` for SCMS, `MAX_CSB_CREDITS_PER_EGRESS = 2` for CRS). Each colloc FIFO has `2 >> 1 = 1` credit (up for agt0, dn for agt1). This per-agent split is why a TGR colloc FIFO or a CSB FIFO only ever gets 1 own credit (18a, 18b).
+- **Bufferless rows:** in D1/D3, credits towards rows 0 / 3 are frozen and bypassed (`cms/cms_egress.sv:262–266`; CRS side forces the colloc credit to 1 via `IS_BUFFER_LESS_CRS`) because `crs_bufferless` never returns credits.
+
+| Egress | Row range (`ROW_END_ID`) | Per-row FIFOs | Colloc FIFOs | Total |
+|---|---|---|---|---|
+| SCMS D1 / D3 (row 1) | 0..3 (`NUM_ROWS-1`) | [0], [2], [3] | up (agt0), dn (agt1) | 5 |
+| CRS D1 col0 rows 0 / 2 / 3 | 0..3 (`NUM_CRS+1`) | the 3 rows other than its own | up, dn | 5 |
+| SCMS D2 hops 0 / 3 / 4 / 7 | 0..7 (`NUM_FULL_RING-1`) | the other 7 hops | up, dn | 9 |
+| SCRS D2 hops 1 / 2 / 5 / 6 | 0..7 (`NUM_FULL_RING-1`) | the other 7 hops | up, dn | 9 |
+
+#### Egress depth and why
+
+`EGRESS_BUFFER_DEPTH = CMS_EGR_BUFFER_DEPTH = 2` (SCMS) and `CRS_EGRESS_BUFFER_DEPTH = CRS_EGR_BUFFER_DEPTH = 2` (CRS), `mesh/sva/mesh_top.sv` parameters.
+
+- The egress is the **only back-pressured block**; its depth is **not** derived from credits like TGR / CSB / TA.
+- `num_msg_in_egress` counts the whole egress. `ASM_ready_0_if_egress_full`, `ASM_one_ready_0_if_egress_almost_full`, `ASM_ready_1_if_egress_not_full` (`cms/cms_egress.sv:69–82`, same in `crs_egress.sv`) stall the agents: at depth no agent is ready, at depth − 1 only one, otherwise both.
+- So the **whole egress** holds at most 2 messages. Each FIFO is also 2 deep because both can go to the same row (e.g. both agents in the same cycle), so no egress FIFO can overflow.
+- The value 2 is a modelling choice to keep state small; messages wait in the egress for downstream credits rather than being dropped.
+
+#### What each egress holds (`cms/egress_d1_to_d2_cns.sv`)
+
+| Egress | Allowed destinations | Live per-row FIFOs | Colloc carries | Dead |
+|---|---|---|---|---|
+| **D1 col0 SCMS (row 1)** | `dst_col ∈ {0, 3}`; col0 → `dst_row` 0..3 (`ASM_d1_col0_dst_row_le_3`); D2 → row 1 with or without a turn (`ASM_d1_to_d2_wo_ta_dst_row_1`, `ASM_d1_ta_row_dst_d2`) | [0], [2], [3]: col0 vring traffic (rows 0 / 3 credit-bypassed) | own row-1 agents and all D1 → D2 traffic (pivot at row 1) | none |
+| **D1 col1 SCMS** | col1 only at `dst_row == 1` (`ASM_d1_dst_row_col1`); D2 → row 1 | – | everything | **[0], [2], [3]** |
+| **D3 col5 / col6 SCMS** | D3 only to itself, same row (`ASM_d3_no_ta_intra`); D2 → row 1 (`ASM_d3_no_ta_dst_row1`, `ASM_d3_ta_row_dst_d2`) | – | everything | **[0], [2], [3]** each |
+| **D1 col0 CRS (rows 0 / 2 / 3)** | `dst_col ∈ {0, 3}` (`ASM_d1_dst_not_dummy_col`, `ASM_d1_dst_not_d3`); col0 → any row 0..3; D2 → row 1 | all 3: the other col0 rows, incl. row 1 for traffic to D2 or to the row-1 SCMS | own row (own CSB; rows 0 / 3 bufferless) | none |
+| **D2 SCMS (hops 0 / 3 / 4 / 7)** | `dst_col = 3` to any hop 0..7; exits col0 → 7, col1 → 0, col5 → 3, col6 → 4 (`ASM_d2_to_d1_wo_ta_*`, `ASM_d2_ta_row_dst_col0`) | all 7 (every hop is reachable as a D2 destination) | own hop | none |
+| **D2 SCRS (hops 1 / 2 / 5 / 6)** | same as D2 SCMS (D2 block also binds CRS) | all 7 | own hop (own CSB) | none |
+
+#### Dead egress FIFOs
+
+| Egress | Dead FIFOs | Entries |
+|---|---|---|
+| D1 col1 SCMS | [0], [2], [3] | 6 |
+| D3 col5 SCMS | [0], [2], [3] | 6 |
+| D3 col6 SCMS | [0], [2], [3] | 6 |
+| **Total** | 9 FIFOs | **18** |
+
+**Impact:**
+- Already known: their slot checks are disabled by `ENABLE_SLOT_CHECKS (IS_CMS_IN_D2 || (IS_CMS_IN_D1 && MY_COLUMN == 0))` (`cms/cms_egress.sv:214`), the "18 vacuous covers removed" item in the table below. The FIFOs themselves are still built, so their state remains.
+- The same three nodes (D1 col1, D3 col5, D3 col6) also have idle TAs (18c); their TGR carries only own traffic (18a).
+
+#### All four blocks
+
+| | Egress | TGR | CSB | TA |
+|---|---|---|---|---|
+| Input | agents | vring | vring | hring |
+| Output | vring / own TGR or CSB | hring | agents | vring |
+| FIFO chosen by | routing row (`ta_row` / `dst_row`); colloc by agent | exit column | `src_agt` | `dst_row` |
+| FIFOs | 5 (D1 / D3), 9 (D2) | 4 | 2 | 3 / 7 |
+| Depth | 2 | 8 / 2 / 21 | 10 / 24 | 4 |
+| Depth set by | back-pressure assumptions | credit pool | credit pool | credit pool |
+| Dead | per-row FIFOs at D1 col1, D3 col5, D3 col6 (9) | 8 per-column | none | whole TA at D1 col1, D3 col5, D3 col6 (9) |
+
+### 18e. Depth table – every FIFO, per domain: current, calculated, expected
+
+- **Current** = depth before 18f.
+- **Calculated** = the most messages that can actually be in that FIFO at once (credit pool for TGR / TA / CSB; back-pressure cap for the egress); 0 = dead FIFO.
+- **Expected** = the depth the FIFO should have (= calculated, except where noted). Values that change in 18f are in **bold**.
+- Parameters: `NUM_ROWS = 4`, `NUM_CRS = 2`, `NUM_ROWS_IN_D2 = 2`, `NUM_FULL_RING = 8`, `MAX_TGR_CREDITS_PER_EGRESS = 2`, `MAX_CSB_CREDITS_PER_EGRESS = 2`, `MAX_CSB_CREDITS_PER_TA = 2`, `MAX_TA_CREDITS_PER_TGR = 4`, `CMS_EGR_BUFFER_DEPTH = CRS_EGR_BUFFER_DEPTH = 2`.
+
+#### Domain 1
+
+| Block | Node | FIFO | Current | Calculated | Expected | How calculated |
+|---|---|---|---|---|---|---|
+| Egress | SCMS col0 row1 | per-row [0], [2], [3] | 2 | 2 | 2 | egress total capped at 2 by `ASM_ready_*` |
+| Egress | SCMS col0 row1 | colloc up / dn | 2 | 2 | 2 | same |
+| Egress | SCMS col1 row1 | per-row [0], [2], [3] | 2 | 0 (dead) | 2 | never written (18d); kept |
+| Egress | SCMS col1 row1 | colloc up / dn | 2 | 2 | 2 | all traffic is colloc |
+| Egress | CRS col0 rows 0 / 2 / 3 | per-row (3) / colloc up, dn | 2 | 2 | 2 | egress cap |
+| TGR | col0 row1 | colloc-L / colloc-R | 8 | 7 | **7** | rows 0/2/3 CRS egress × 2 + own egress 1 (one agent side) |
+| TGR | col0 row1 | FIFO[3] | 8 | 8 | 8 | rows 0/2/3 × 2 + own up 1 + dn 1 |
+| TGR | col0 row1 | FIFO[1] | 8 | 0 (dead) | 8 | per-column depth; dead (18a) |
+| TGR | col1 row1 | colloc-L / colloc-R | 2 | 1 | 2 | own egress, one agent side; kept at 2 (no depth-1 `dual_wr_fifo`, no covers here) |
+| TGR | col1 row1 | FIFO[3] | 2 | 2 | 2 | own up 1 + dn 1 |
+| TGR | col1 row1 | FIFO[0] | 2 | 0 (dead) | 2 | dead (18a) |
+| TA | col0 row1 | FIFO[0], [2], [3] | 4 | 4 | 4 | one feeding TGR (D2 hop 7) × `MAX_TA_CREDITS_PER_TGR`, credits not per row |
+| TA | col1 row1 | FIFO[0], [2], [3] | 4 | 0 (dead) | 4 | whole TA idle (18c) |
+| CSB | col0 row2 | left / right | 10 | 9 | 10 | 3 egress × 2 + TA 2 + own 1 per agent side (10 if own credits are not per agent; not re-checked); kept |
+| CSB | col0 rows 0 / 3 | – | – | – | – | `crs_bufferless`, no CSB |
+
+#### Domain 2
+
+| Block | Node | FIFO | Current | Calculated | Expected | How calculated |
+|---|---|---|---|---|---|---|
+| Egress | SCMS hops 0/3/4/7, SCRS hops 1/2/5/6 | per-row (7) / colloc up, dn | 2 | 2 | 2 | egress cap |
+| TGR | SCMS hops 0/7/3/4 | colloc-L / colloc-R | 21 | 21 | 21 | 3 other SCMS × (egress 2 + TA 2) + 4 SCRS × 2 + own 1 |
+| TGR | SCMS hops 0/7/3/4 | live per-column (hop 0 FIFO[1], hop 7 FIFO[0], hop 3 FIFO[5], hop 4 FIFO[6]) | 21 | 16 | **16** | 3 other SCMS × 2 + 4 SCRS × 2 + own up 1 + dn 1; turned TA traffic is always colloc |
+| TGR | SCMS hops 0/7/3/4 | dead per-column (hop 0 FIFO[0], hop 7 FIFO[1], hop 3 FIFO[6], hop 4 FIFO[5]) | 21 | 0 (dead) | **16** | per-column depth; dead (18a) |
+| TA | SCMS hops 0/7/3/4 | 7 per-hop FIFOs | 4 | 4 | 4 | one feeding TGR (D1/D3 across the ASF) × 4 |
+| CSB | SCRS hops 1/2/5/6 | left / right | 24 | 23 | 24 | 4 SCMS × (2 + 2) + 3 other SCRS × 2 + own 1 per agent side (24 if not per agent); kept |
+
+#### Domain 3
+
+| Block | Node | FIFO | Current | Calculated | Expected | How calculated |
+|---|---|---|---|---|---|---|
+| Egress | SCMS col5 / col6 row1 | per-row [0], [2], [3] | 2 | 0 (dead) | 2 | never written (18d); kept |
+| Egress | SCMS col5 / col6 row1 | colloc up / dn | 2 | 2 | 2 | all traffic is colloc |
+| TGR | col5 / col6 row1 | colloc-L / colloc-R | 2 | 1 | 2 | own egress, one agent side; kept at 2 |
+| TGR | col5 / col6 row1 | FIFO[3] | 2 | 2 | 2 | own up 1 + dn 1 |
+| TGR | col5 FIFO[6] / col6 FIFO[5] | per-column | 2 | 0 (dead) | 2 | dead (18a) |
+| TA | col5 / col6 row1 | FIFO[0], [2], [3] | 4 | 0 (dead) | 4 | whole TA idle (18c) |
+| CSB | – | – | – | – | – | no CRS in D3 |
+
+**Result:** the only real mismatch is the TGR, where one `TGR_BUFFER_DEPTH` serves two FIFO kinds with different credit pools (D1 col0: colloc 7 vs per-column 8; D2: colloc 21 vs per-column 16). Everything else either matches, is dead state, or has 1 spare entry (CSB, left as is). Fixed in 18f.
+
+### 18f. Change – separate TGR colloc depth (`TGR_COLLOC_BUFFER_DEPTH`)
+
+**Why:** all four TGR FIFOs shared `TGR_BUFFER_DEPTH`, set to the larger of the two needs (#16). The FIFO kind with the smaller credit pool could therefore never fill, which made 10 of the 11 never-hit covers in #17 unreachable by construction.
+
+**What changed**
+
+| File | Line | Before | After | Why |
+|---|---|---|---|---|
+| `cms/cms_tgr.sv` | 13 | – | `parameter TGR_COLLOC_BUFFER_DEPTH = TGR_BUFFER_DEPTH` | new depth for the colloc FIFOs; default keeps old behaviour |
+| `cms/cms_tgr.sv` | 246, 261 | `.DEPTH (TGR_BUFFER_DEPTH)` | `.DEPTH (TGR_COLLOC_BUFFER_DEPTH)` | `tgr_fifo_per_colloc_right_dst` / `_left_dst`; `tgr_fifo_per_diff_dst` keeps `TGR_BUFFER_DEPTH` |
+| `cms/cms_top.sv` | 14 | – | `parameter TGR_COLLOC_BUFFER_DEPTH = TGR_BUFFER_DEPTH` | pass-through; `mesh_top_DMR.sv` and other users are unaffected by the default |
+| `cms/cms_top.sv` | 382 | – | `.TGR_COLLOC_BUFFER_DEPTH (TGR_COLLOC_BUFFER_DEPTH)` | connect to `cms_tgr` |
+| `mesh/sva/mesh_top.sv` | 621 (D1) | – | col0: `(NUM_ROWS-1)*MAX_CSB_CREDITS_PER_EGRESS + (MAX_TGR_CREDITS_PER_EGRESS>>1)` = 7; col1: `MAX_TGR_CREDITS_PER_EGRESS` = 2 | colloc pool (18e) |
+| `mesh/sva/mesh_top.sv` | 1038 / 2032 (D2, D1-side / D3-side) | `TGR_BUFFER_DEPTH` = 21 (colloc formula) | `TGR_BUFFER_DEPTH = (NUM_FULL_RING-NUM_ROWS_IN_D2*NUM_CRS-1)*MAX_TGR_CREDITS_PER_EGRESS + NUM_ROWS_IN_D2*NUM_CRS*MAX_CSB_CREDITS_PER_EGRESS + MAX_TGR_CREDITS_PER_EGRESS` = 16 | per-column pool: no TA credits (18e) |
+| `mesh/sva/mesh_top.sv` | 1039 / 2033 (D2) | – | `TGR_COLLOC_BUFFER_DEPTH` = the old 21 formula | colloc pool unchanged |
+| `mesh/sva/mesh_top.sv` | 1846 (D3) | – | `TGR_COLLOC_BUFFER_DEPTH (MAX_TGR_CREDITS_PER_EGRESS)` = 2 | unchanged value, explicit |
+
+**New TGR depths**
+
+| TGR | Colloc (before → after) | Per-column (before → after) |
+|---|---|---|
+| D1 col0 | 8 → **7** | 8 → 8 |
+| D1 col1, D3 col5 / col6 | 2 → 2 | 2 → 2 |
+| D2 hops 0/7/3/4 | 21 → 21 | 21 → **16** |
+
+**Expected effect on the 19 bounded covers (#17)**
+
+| Covers | Before | After |
+|---|---|---|
+| D1 col0 colloc R / L (2) | never (7 < 8) | ~~reachable, shallow~~ **still never** – corrected in #19: the FIFO drains while it fills, peak 6 < 7 |
+| D1 col0 left non-colloc (1) | never (8 + 1 > 8) | **still never**: left output at col0 is colloc-left only, so FIFO[3] full (8) + 1 colloc message = 9 > pool 8. Not fixable by depth (FIFO[3] needs 8). Remove or waive |
+| D2 non-colloc, full FIFO's own head leaving (4: hops 3/4 right, hops 0/7 left) | never (16 < 21) | **reachable, deep**: all 16 egress credits for this hop in one exit column |
+| D2 non-colloc, other side (4: hops 0/7 right, hops 3/4 left) | never | **reachable, very deep**: 16 per-column + 1 colloc message, which must be turned D1/D3 traffic via a D2 TA (pool 16 + 6 TA = 22) |
+| D2 colloc R / L (8) | reachable, deep | unchanged (depth still 21) |
+
+So 10 of the 11 never-hit covers become reachable. The 2 D1 col0 colloc covers are the only shallow ones; the 8 D2 non-colloc covers need 16–17 messages, comparable to the D2 colloc covers that are already bounded at 21–27, so they may still end bounded unless given more depth / time.
+
+**State:** D1 col0 colloc FIFOs −2 entries; each D2 TGR's two per-column FIFOs (live and dead) −10 entries, i.e. −40 over the four D2 TGRs.
+
+**Verification:** `slang --single-unit` on `mesh_top` (library dirs from `mesh_top.f`) shows no diagnostic for `TGR_COLLOC_BUFFER_DEPTH`, `cms_tgr` or any parameter override. The remaining errors are the pre-existing ones of the full standalone build (undeclared `FULL_MSG__st` etc. in `cms_top` from file order, `-Windex-oob` in unused generate branches of `mesh_top`).
+
+**Re-run:** all TGR buffer-full covers (D1 col0, D2), all TGR / TA / egress slot checks, TGR `fwd_prog`, and the #15 egress colloc-DN slot check (D1 col0 colloc FIFO is now exactly its credit pool).
+
+**Follow-up:** remove D1 col0 `COV_left_valid_out_after_noncolloc_buffer_full`, which stays unreachable – done in 18g.
+
+### 18g. Change – D1 col0 left non-colloc cover restricted to D2
+
+**Why:** `COV_left_valid_out_after_noncolloc_buffer_full` = `(|fifo_full) && left_valid_out && left_ready_in`. At the D1 col0 TGR:
+- `MY_COLUMN = 0 = COL_START_ID`, so the left arbiter range `[MY_COLUMN:COL_START_ID]` is `[0:0]`: the **left output can only come from colloc-left**;
+- the only live per-column FIFO is FIFO[3] (FIFO[1] is dead, 18a), depth 8;
+- so the cover needs FIFO[3] full (8 messages) **and** a colloc-left message leaving at the same time = 9 messages;
+- the whole TGR credit pool is 8 (rows 0/2/3 CRS egress × 2 + own up 1 + dn 1), and FIFO[3] and colloc share it (the same egress credit towards row 1 is used for both);
+- 9 > 8, so the cover is unreachable for every depth choice. FIFO[3] cannot be made shallower than 8 without overflowing.
+
+**Change**
+
+| File | Line | Before | After |
+|---|---|---|---|
+| `cms/cms_tgr.sv` | 800–806 | cover generated in every TGR of `gen_buf_full_cov` (D1 col0 + D2) | wrapped in `if (IS_CMS_IN_D2) begin : gen_left_noncolloc_cov` |
+
+The other three buffer-full covers are unchanged. In D2 the cover is reachable (18f), so it is kept there.
+
+**Impact**
+- D1 col0 `COV_left_valid_out_after_noncolloc_buffer_full` is no longer generated: one fewer bounded cover.
+- **Hierarchy name change in D2:** the cover is now `...cms_tgr_inst.gen_buf_full_cov.gen_left_noncolloc_cov.COV_left_valid_out_after_noncolloc_buffer_full`. Update any waiver / tcl / report filter that uses the old path (none found in the repo).
+- The 19 bounded covers from #17 now map to: 2 expected to hit (D1 col0 colloc), 8 D2 non-colloc reachable but deep, 8 D2 colloc reachable but deep, 1 removed.
+
+**Verification:** `slang --single-unit` on `mesh_top` shows no diagnostic in `cms_tgr.sv`; the error/warning counts are the same as in 18f (pre-existing standalone-build errors only).
+
+**Re-run:** all TGR buffer-full covers.
+
+---
+
+## 19. D1 col0 TGR colloc-full covers still not hit with depth 7
+
+**Covers (bounded after the 18f run)**
+
+| Cover | Bound | Time (s) |
+|---|---|---|
+| `mesh_top.D1_SCMS_COL[0].D1_SCMS_ROW[1].D1_SCMS_ROW_1.scms_d1_inst.cms_tgr_inst.gen_buf_full_cov.COV_right_valid_out_after_colloc_buffer_full` | 21 | 13836.5 |
+| `mesh_top.D1_SCMS_COL[0].D1_SCMS_ROW[1].D1_SCMS_ROW_1.scms_d1_inst.cms_tgr_inst.gen_buf_full_cov.COV_left_valid_out_after_colloc_buffer_full` | 26 | 44560.0 |
+
+**Reason (bucket view):** the colloc FIFO is a 7-slot bucket with 2 inlet pipes (`up`, `dn`) and 1 drain. It is full only if all 7 credited messages are inside at once. 18f counted credits only and missed that the bucket drains while it fills.
+
+1. **The drain never stops.** Output stalls only if `right_ready_in` / `left_ready_in` = 0. These come from the hring `ready_out = ~slot_data_valid | (slot_data_valid & sink_valid)` (`mesh/sva/mesh_ring.sv` L299). Col0's right-out slot is fed only by col0's left slot (wrap), and everything there is sunk at col0 (agt0 drop / TA, both always ready). Colloc output (`COLLOC_DSTBRIDGE`) never goes on the hring. So ready is always 1 and the colloc FIFO pops 1 message per cycle once it holds ≥ 2 (no credit needed).
+2. **Arrivals are limited.** The TGR has only 2 write ports (`tgr_up_valid_in`, `tgr_dn_valid_in`, `cms/cms_top.sv` L536 / L681), shared by vring and own egress → ≤ 2 writes/cycle. For colloc-right (`src_agt=1`): one port brings row 0 (2), the other rows 2/3 (4); own agt1 (1) uses either. So only ~3 cycles can have 2 writes. Colloc-left (`src_agt=0`) has the same shape.
+3. **Best case, cycle by cycle:**
+
+| Cycle | In | Out | Count |
+|---|---|---|---|
+| 1 | 2 | 0 | 2 |
+| 2 | 2 | 0 | 4 |
+| 3 | 2 | 1 (first pop: req → gnt → `valid_out` → `rd_en`) | 5 |
+| 4 | 1 | 1 | 5 |
+
+   The drain can lose at most one more cycle, when FIFO[3] wins the right round-robin once (FIFO[3] can hold only the own agt0 credit, 1 message, because the row credits are all in the colloc FIFO) → **peak 6 < 7**.
+
+   **Colloc-left is even lower: peak 5 < 7.**
+   - `tgr_left_ready_in = hring_left_ready_in` (`cms/cms_top.sv` L765). Col0's left slot only carries messages arriving for col0, which are always sunk (agt0 drop / TA), so it is always ready.
+   - The left arbiter at col0 has a single client, `[MY_COLUMN:COL_START_ID] = [0:0]`. With no FIFO[3]-style competitor, the drain never skips a cycle and the "+1" above does not apply.
+   - The agt0 drop arbiter (`cms_top.sv` L792–793) gives the ring priority but does not stall the TGR (the TGR message pops anyway), so it cannot help fill the FIFO.
+4. A deeper bound does not help: the limit is the arrival rate, not the number of cycles.
+
+**Conclusion:** both covers are unreachable at D1 col0. Depth 7 is still correct for overflow safety (7 credits can be outstanding); not filling is a timing property, so the depth is not lowered to 6.
+
+**Options (not applied)**
+- Restrict both covers at D1 col0 (same pattern as 18g, e.g. `if (IS_CMS_IN_D2)`), or waive them in Jasper.
+- Optional helper cover `colloc count >= 6` to confirm the peak, and assertion `colloc count <= 6` to prove the bound.
 
 ---
 
